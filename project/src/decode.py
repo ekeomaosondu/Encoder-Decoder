@@ -1,188 +1,433 @@
-import random
-import csv
 import math
-from pathlib import Path
-import matplotlib.pyplot as plt
-from collections import deque
+import random
+import time
 
-BASE = Path(__file__).resolve().parent.parent
-DATA = BASE / "data"
-SAMPLE = DATA / "sample"
+EPS = 1e-12
+cache = None
 
 
-def decode(ciphertext: str, has_breakpoint: bool, plain_text: str = None, show_plots: bool = True) -> str:
-    with open(DATA / "alphabet.csv", mode='r', newline='') as f:
-        reader = csv.reader(f)
-        alphabet = list(reader)[0]
+def load_model():
+    global cache
+    if cache is not None:
+        return cache
 
-    with open(DATA / 'letter_probabilities.csv', mode='r', newline='') as f:
-        reader = csv.reader(f)
-        P = [float(i) for i in list(reader)[0]]
+    with open("data/alphabet.csv", "r") as f:
+        alphabet = f.read().strip("\n").split(",")
 
-    with open(DATA / 'letter_transition_matrix.csv', mode='r', newline='') as f:
-        reader = csv.reader(f)
-        M = list(reader)
+    with open("data/letter_probabilities.csv", "r") as f:
+        P = [float(x) for x in f.read().strip().split(",")]
 
-    alphabet_indices = {alphabet[i]: i for i in range(len(alphabet))}
-    for row in range(len(M)):
-        for col in range(len(M[0])):
-            M[row][col] = float(M[row][col])
+    with open("data/letter_transition_matrix.csv", "r") as f:
+        M = []
+        for line in f:
+            line = line.strip()
+            if line:
+                M.append([float(x) for x in line.split(",")])
+
+    index = {c: i for i, c in enumerate(alphabet)}
+    m = len(alphabet)
+
+    space = index.get(" ")
+    period = index.get(".")
+    letters = set(index[c] for c in alphabet if c not in {" ", "."})
+
+    first = [math.log(max(P[i], EPS)) for i in range(m)]
+    for i in range(m):
+        if i not in letters:
+            first[i] -= 25.0
+
+    pair = [[0.0] * m for _ in range(m)]
+    for prev in range(m):
+        for curr in range(m):
+            val = math.log(max(M[curr][prev], EPS))
+
+            if prev == space and curr not in letters:
+                val -= 25.0
+            if prev == period and curr != space:
+                val -= 25.0
+            if curr == period and prev not in letters:
+                val -= 25.0
+
+            pair[prev][curr] = val
+
+    cache = alphabet, index, first, pair
+    return cache
+
+def as_bool(x):
+    return str(x).lower() == "true"
+
+
+def random_perm(m, rng):
+    perm = list(range(m))
+    rng.shuffle(perm)
+    return perm
+
+
+def random_pair(m, rng):
+    a = rng.randrange(m)
+    b = rng.randrange(m - 1)
+    if b >= a:
+        b += 1
+    return a, b
+
+
+def make_positions(cipher_idx, m):
+    positions = [[] for _ in range(m)]
+    for i, c in enumerate(cipher_idx):
+        positions[c].append(i)
+    return positions
+
+
+def decode_single_indices(cipher_idx, perm):
+    return [perm[c] for c in cipher_idx]
+
+
+def decode_break_indices(cipher_idx, perm1, perm2, b):
+    return [perm1[c] if i < b else perm2[c] for i, c in enumerate(cipher_idx)]
+
+
+def indices_to_text(decoded_idx, alphabet):
+    return "".join(alphabet[i] for i in decoded_idx)
+
+
+def score_indices(decoded_idx, first, pair):
+    if not decoded_idx:
+        return 0.0
+
+    total = first[decoded_idx[0]]
+    for i in range(1, len(decoded_idx)):
+        total += pair[decoded_idx[i - 1]][decoded_idx[i]]
+    return total
+
+
+def local_delta(decoded, changed_positions, new_value, first, pair):
+    n = len(decoded)
+    changed = set(changed_positions)
+
+    if not changed:
+        return 0.0
+
+    old_score = 0.0
+    new_score = 0.0
+
+    if 0 in changed:
+        old_score += first[decoded[0]]
+        new_score += first[new_value(0)]
+
+    edges = set()
+    for p in changed:
+        if p > 0:
+            edges.add(p)
+        if p + 1 < n:
+            edges.add(p + 1)
+
+    for e in edges:
+        old_score += pair[decoded[e - 1]][decoded[e]]
+        new_score += pair[new_value(e - 1)][new_value(e)]
+
+    return new_score - old_score
+
+
+def accept(new_score, old_score, rng, temperature):
+    if new_score >= old_score:
+        return True
+    return math.log(max(rng.random(), EPS)) < (new_score - old_score) / temperature
+
+
+def single_iters(n):
+    if n < 250:
+        return 22000
+    if n < 700:
+        return 18000
+    if n < 1300:
+        return 15000
+    return 12000
+
+
+def joint_iters(n):
+    if n < 250:
+        return 30000
+    if n < 700:
+        return 25000
+    if n < 1300:
+        return 21000
+    return 17000
+
+
+def mcmc_single(cipher_idx, rng, iterations=None, initial_perm=None, deadline=None):
+    alphabet, index, first, pair = load_model()
+    m = len(alphabet)
+    positions = make_positions(cipher_idx, m)
+
+    if iterations is None:
+        iterations = single_iters(len(cipher_idx))
+
+    perm = initial_perm.copy() if initial_perm is not None else random_perm(m, rng)
+    decoded = decode_single_indices(cipher_idx, perm)
+    score = score_indices(decoded, first, pair)
+
+    best_perm = perm.copy()
+    best_score = score
+
+    for t in range(iterations):
+        if deadline is not None and (t & 1023) == 0 and time.perf_counter() > deadline:
+            break
+
+        a, b = random_pair(m, rng)
+        old_a = perm[a]
+        old_b = perm[b]
+        changed = positions[a] + positions[b]
+
+        def new_value(k):
+            c = cipher_idx[k]
+            if c == a:
+                return old_b
+            if c == b:
+                return old_a
+            return decoded[k]
+
+        temperature = 1.7 if t < iterations // 4 else 1.0
+        new_score = score + local_delta(decoded, changed, new_value, first, pair)
+
+        if accept(new_score, score, rng, temperature):
+            perm[a], perm[b] = perm[b], perm[a]
+
+            for k in changed:
+                decoded[k] = perm[cipher_idx[k]]
+
+            score = new_score
+
+            if score > best_score:
+                best_score = score
+                best_perm = perm.copy()
+
+    return best_perm, best_score
+
+
+def mcmc_single_restarts(cipher_idx, rng, deadline=None):
+    alphabet, index, first, pair = load_model()
+    n = len(cipher_idx)
+
+    if n < 250:
+        restarts = 4
+    elif n < 900:
+        restarts = 3
+    else:
+        restarts = 2
+
+    best_perm = random_perm(len(alphabet), rng)
+    best_score = score_indices(decode_single_indices(cipher_idx, best_perm), first, pair)
+
+    base_iters = max(2500, single_iters(n) // restarts)
+
+    for i in range(restarts):
+        if deadline is not None and time.perf_counter() > deadline:
+            break
+
+        perm, score = mcmc_single(cipher_idx, rng, base_iters, deadline=deadline)
+
+        if score > best_score:
+            best_perm = perm
+            best_score = score
+
+    return best_perm, best_score
+
+
+def propose_breakpoint(b, n, rng):
+    if rng.random() < 0.86:
+        radius = max(3, n // 45)
+        delta = rng.randint(-radius, radius)
+        if delta == 0:
+            delta = 1
+        return max(0, min(n, b + delta))
+
+    return rng.randint(0, n)
+
+
+def breakpoint_changed_positions(old_b, new_b):
+    if old_b == new_b:
+        return []
+    lo = min(old_b, new_b)
+    hi = max(old_b, new_b)
+    return list(range(lo, hi))
+
+
+def mcmc_joint_breakpoint(cipher_idx, rng, initial_perm=None, deadline=None):
+    alphabet, index, first, pair = load_model()
+    m = len(alphabet)
+    n = len(cipher_idx)
+    positions = make_positions(cipher_idx, m)
+
+    if initial_perm is None:
+        initial_perm = random_perm(m, rng)
+
+    perm1 = initial_perm.copy()
+    perm2 = initial_perm.copy()
+    b = n // 2
+
+    decoded = decode_break_indices(cipher_idx, perm1, perm2, b)
+    score = score_indices(decoded, first, pair)
+
+    best_perm1 = perm1.copy()
+    best_perm2 = perm2.copy()
+    best_b = b
+    best_score = score
+
+    iterations = joint_iters(n)
+
+    for t in range(iterations):
+        if deadline is not None and (t & 1023) == 0 and time.perf_counter() > deadline:
+            break
+
+        move = rng.random()
+        b_new = b
+        swap1 = None
+        swap2 = None
+        changed = []
+
+        if move < 0.42 and b > 0:
+            a, c = random_pair(m, rng)
+            swap1 = (a, c)
+
+            for k in positions[a]:
+                if k < b:
+                    changed.append(k)
+            for k in positions[c]:
+                if k < b:
+                    changed.append(k)
+
+        elif move < 0.84 and b < n:
+            a, c = random_pair(m, rng)
+            swap2 = (a, c)
+
+            for k in positions[a]:
+                if k >= b:
+                    changed.append(k)
+            for k in positions[c]:
+                if k >= b:
+                    changed.append(k)
+
+        elif move < 0.94:
+            b_new = propose_breakpoint(b, n, rng)
+            changed.extend(breakpoint_changed_positions(b, b_new))
+
+        else:
+            b_new = propose_breakpoint(b, n, rng)
+            changed.extend(breakpoint_changed_positions(b, b_new))
+
+            if rng.random() < b_new / max(n, 1) and b_new > 0:
+                a, c = random_pair(m, rng)
+                swap1 = (a, c)
+
+                for k in positions[a]:
+                    if k < b_new:
+                        changed.append(k)
+                for k in positions[c]:
+                    if k < b_new:
+                        changed.append(k)
+
+            elif b_new < n:
+                a, c = random_pair(m, rng)
+                swap2 = (a, c)
+
+                for k in positions[a]:
+                    if k >= b_new:
+                        changed.append(k)
+                for k in positions[c]:
+                    if k >= b_new:
+                        changed.append(k)
+
+        def new_value(k):
+            ci = cipher_idx[k]
+
+            if k < b_new:
+                if swap1 is not None:
+                    a, c = swap1
+                    if ci == a:
+                        return perm1[c]
+                    if ci == c:
+                        return perm1[a]
+                return perm1[ci]
+
+            if swap2 is not None:
+                a, c = swap2
+                if ci == a:
+                    return perm2[c]
+                if ci == c:
+                    return perm2[a]
+            return perm2[ci]
+
+        temperature = 1.8 if t < iterations // 4 else 1.0
+        new_score = score + local_delta(decoded, changed, new_value, first, pair)
+
+        if accept(new_score, score, rng, temperature):
+            if swap1 is not None:
+                a, c = swap1
+                perm1[a], perm1[c] = perm1[c], perm1[a]
+
+            if swap2 is not None:
+                a, c = swap2
+                perm2[a], perm2[c] = perm2[c], perm2[a]
+
+            b = b_new
+
+            for k in set(changed):
+                ci = cipher_idx[k]
+                if k < b:
+                    decoded[k] = perm1[ci]
+                else:
+                    decoded[k] = perm2[ci]
+
+            score = new_score
+
+            if score > best_score:
+                best_score = score
+                best_perm1 = perm1.copy()
+                best_perm2 = perm2.copy()
+                best_b = b
+
+    return best_perm1, best_perm2, best_b, best_score
+
+
+def decode(ciphertext: str,
+           has_breakpoint: bool = False,
+           plain_text: str = None,
+           show_plots: bool = False) -> str:
+    alphabet, index, first, pair = load_model()
 
     if ciphertext == "":
-        return ciphertext
+        return ""
 
-    # Bigram conditional entropy H(X_k | X_{k-1}) = -sum_{i,j} P_j * M_{ij} * log2(M_{ij})
-    english_entropy_bits = 0.0
-    for j in range(len(alphabet)):
-        for i in range(len(alphabet)):
-            if M[i][j] > 0:
-                english_entropy_bits -= P[j] * M[i][j] * math.log2(M[i][j])
+    rng = random.Random()
+    cipher_idx = [index[c] for c in ciphertext]
+    n = len(cipher_idx)
 
-    def perm_to_dict(perm):
-        return {alphabet[i]: perm[i] for i in range(len(perm))}
+    start = time.perf_counter()
+    deadline = start + (42.0 if as_bool(has_breakpoint) else 24.0)
 
-    def log_likelihood(text, f_hat_dict):
-        text_hat = "".join(f_hat_dict[letter] for letter in text)
-        p = math.log(P[alphabet_indices[text_hat[0]]])
-        for i in range(1, len(text_hat)):
-            letter = text_hat[i]
-            last_letter = text_hat[i - 1]
-            if M[alphabet_indices[letter]][alphabet_indices[last_letter]] == 0:
-                return float('-inf')
-            p += math.log(M[alphabet_indices[letter]][alphabet_indices[last_letter]])
-        return p
+    if not as_bool(has_breakpoint):
+        best_perm, best_score = mcmc_single_restarts(cipher_idx, rng, deadline=deadline)
+        return indices_to_text(decode_single_indices(cipher_idx, best_perm), alphabet)
 
-    def decoding_accuracy(f_hat):
-        mapping = perm_to_dict(f_hat)
-        decoded_text = "".join(mapping[letter] for letter in ciphertext)
-        correct = sum(1 for a, b in zip(decoded_text, plain_text) if a == b)
-        return correct / len(plain_text)
+    init_perm, init_score = mcmc_single(
+        cipher_idx,
+        rng,
+        iterations=max(3000, single_iters(n) // 2),
+        deadline=deadline
+    )
 
-    def MCMC(text):
-        tracking_accuracy = plain_text is not None
-        accuracy_log = [] if tracking_accuracy else None
+    p1, p2, b, joint_score = mcmc_joint_breakpoint(
+        cipher_idx,
+        rng,
+        initial_perm=init_perm,
+        deadline=deadline
+    )
 
-        accepted_lln = []
-        lln_per_sym_bits = []
-        window_log = []
-        window = deque()
-        window_sum = 0
-        window_size = 100
+    joint_decoded = decode_break_indices(cipher_idx, p1, p2, b)
+    global_decoded = decode_single_indices(cipher_idx, init_perm)
+    global_score = score_indices(global_decoded, first, pair)
 
-        f_hat = random.sample(alphabet, len(alphabet))
-        best_f_hat = f_hat.copy()
-        curr_log_likelihood = log_likelihood(text, perm_to_dict(f_hat))
-        best_likelihood = curr_log_likelihood
+    if global_score > joint_score:
+        return indices_to_text(global_decoded, alphabet)
 
-        for _ in range(10000):
-            a, b = random.sample(range(len(alphabet)), 2)
-            f_hat_prime = f_hat.copy()
-            f_hat_prime[a] = f_hat[b]
-            f_hat_prime[b] = f_hat[a]
-
-            next_log_likelihood = log_likelihood(text, perm_to_dict(f_hat_prime))
-            log_alpha = next_log_likelihood - curr_log_likelihood
-
-            if math.log(random.random()) < log_alpha:
-                f_hat = f_hat_prime.copy()
-                curr_log_likelihood = next_log_likelihood
-                window.append(1)
-            else:
-                window.append(0)
-
-            if curr_log_likelihood > best_likelihood:
-                best_f_hat = f_hat.copy()
-                best_likelihood = curr_log_likelihood
-
-            if tracking_accuracy:
-                accuracy_log.append(decoding_accuracy(best_f_hat))
-
-            window_sum += window[-1]
-            if len(window) > window_size:
-                window_sum -= window.popleft()
-
-            accepted_lln.append(curr_log_likelihood)
-            # Part 3(e): log-likelihood per symbol in bits (divide by n * ln2)
-            lln_per_sym_bits.append(curr_log_likelihood / (math.log(2) * len(text)))
-            window_log.append(window_sum / window_size)
-
-        if show_plots:
-            # Part 3(a): log-likelihood vs iteration
-            plt.figure()
-            plt.plot(accepted_lln)
-            plt.xlabel("Iteration")
-            plt.ylabel("Log-Likelihood")
-            plt.title("Log-Likelihood of Accepted State vs Iteration")
-            plt.show()
-
-            # Part 3(b): windowed acceptance rate
-            plt.figure()
-            plt.plot(window_log)
-            plt.xlabel("Iteration")
-            plt.ylabel("Acceptance Rate")
-            plt.title(f"Windowed Acceptance Rate (T = {window_size})")
-            plt.show()
-
-            # Part 3(c): decoding accuracy
-            if tracking_accuracy:
-                plt.figure()
-                plt.plot(accuracy_log)
-                plt.xlabel("Iteration")
-                plt.ylabel("Decoding Accuracy")
-                plt.title("Decoding Accuracy (best permutation so far)")
-                plt.show()
-
-            # Part 3(e): log-likelihood per symbol in bits vs English entropy
-            plt.figure()
-            plt.plot(lln_per_sym_bits, label="MCMC (current state)")
-            plt.axhline(y=-english_entropy_bits, color='r', linestyle='--',
-                        label=f"Bigram entropy of English ({english_entropy_bits:.3f} bits/symbol)")
-            plt.xlabel("Iteration")
-            plt.ylabel("Log-Likelihood per Symbol (bits)")
-            plt.title("Log-Likelihood per Symbol vs Iteration (Part 3e)")
-            plt.legend()
-            plt.show()
-
-        return f_hat, best_f_hat
-
-    f_hat, best_f_hat = MCMC(ciphertext)
-    best_f_hat_dict = {alphabet[i]: best_f_hat[i] for i in range(len(alphabet))}
-    return "".join(best_f_hat_dict[letter] for letter in ciphertext)
-
-
-if __name__ == "__main__":
-    CIPHER = SAMPLE / 'ciphertext.txt'
-    PLAIN = SAMPLE / 'plaintext.txt'
-
-
-    with open(CIPHER, mode='r', newline='') as f:
-        ciphertext = f.read().strip()
-
-    with open(PLAIN, mode='r', newline='') as f:
-        plain_text = f.read().strip()
-
-    # Parts 3(a)(b)(c)(e): full decode with all diagnostic plots
-    decoded = decode(ciphertext, False, plain_text, show_plots=True)
-    print(decoded)
-
-    # Part 3(d): accuracy vs segment length
-    seg_lengths = [100, 200, 500, 1000, 2000, len(ciphertext)]
-    accuracies = []
-
-    for seg_len in seg_lengths:
-        segments = [ciphertext[i:i + seg_len] for i in range(0, len(ciphertext), seg_len)]
-        decoded_full = "".join(decode(seg, False, show_plots=False) for seg in segments)
-        acc = sum(a == b for a, b in zip(decoded_full, plain_text)) / len(plain_text)
-        accuracies.append(acc)
-        print(f"seg_len={seg_len:5d}  accuracy={acc:.3f}")
-
-    plt.figure()
-    # Plot segmented results (all but the last, which is full-text)
-    plt.plot(seg_lengths[:-1], accuracies[:-1], 'o-', label="Segmented decoding")
-    plt.axhline(y=accuracies[-1], color='r', linestyle='--',
-                label=f"Full text ({accuracies[-1]:.3f})")
-    plt.xlabel("Segment Length (characters)")
-    plt.ylabel("Decoding Accuracy")
-    plt.title("Decoding Accuracy vs Segment Length (Part 3d)")
-    plt.legend()
-    plt.show()
+    return indices_to_text(joint_decoded, alphabet)
